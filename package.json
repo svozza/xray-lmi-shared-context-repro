@@ -8,6 +8,7 @@
     "bundle": "esbuild handler/index.mjs --bundle --platform=node --target=node22 --format=esm --outfile=handler-dist/index.mjs --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\"",
     "deploy": "npm run bundle && cdk deploy --app 'node cdk/app.mjs' --require-approval never",
     "repro": "node invoke.mjs slot",
+    "repro:gap": "node invoke.mjs slot-gap",
     "control": "node invoke.mjs capture",
     "destroy": "cdk destroy --app 'node cdk/app.mjs' --force"
   },

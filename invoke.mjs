@@ -4,12 +4,17 @@ import {
 } from '@aws-sdk/client-cloudformation';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 
-const MODE = process.argv[2] ?? 'slot';
+const ARG = process.argv[2] ?? 'slot';
 const RUN_ID = `run${Date.now().toString(36)}`;
-if (!['slot', 'capture'].includes(MODE)) {
-  console.error(`Usage: node invoke.mjs [slot|capture]`);
+if (!['slot', 'slot-gap', 'capture'].includes(ARG)) {
+  console.error(`Usage: node invoke.mjs [slot|slot-gap|capture]`);
   process.exit(2);
 }
+const MODE = ARG === 'capture' ? 'capture' : 'slot';
+// slot-gap: yield the event loop between annotate and close, as integrations
+// whose teardown runs in a later lifecycle phase do; surfaces the
+// cross-attribution symptom instead of the silent-drop one
+const GAP = ARG === 'slot-gap';
 const INVOCATION_COUNT = 30;
 
 const cfn = new CloudFormationClient({});
@@ -48,6 +53,7 @@ for (let attempt = 0; ; attempt++) {
       idx: -1,
       role: 'warmup',
       mode: MODE,
+      gap: GAP,
       runId: RUN_ID,
     });
     console.log(' ready');
@@ -63,10 +69,10 @@ for (let attempt = 0; ; attempt++) {
 // in the same execution environment. Dispatching all of them simultaneously
 // saturates the minimum-size fleet, which forces the scheduler to multiplex
 // the overflow into busy environments.
-console.log(`dispatching ${INVOCATION_COUNT} simultaneous invocations (mode: ${MODE})`);
+console.log(`dispatching ${INVOCATION_COUNT} simultaneous invocations (mode: ${ARG})`);
 const results = await Promise.all(
   Array.from({ length: INVOCATION_COUNT }, (_, idx) =>
-    invokeOnce({ invocationId: `inv-${idx}`, idx, role: 'test', mode: MODE, runId: RUN_ID })
+    invokeOnce({ invocationId: `inv-${idx}`, idx, role: 'test', mode: MODE, gap: GAP, runId: RUN_ID })
   )
 );
 
@@ -88,40 +94,52 @@ if (!initTypes.has('lambda-managed-instances') || overlapped === 0) {
 // Union the snapshots per subsegment across all responses: subsegments are
 // created at invocation entry but annotated just before return, so no single
 // response observes every annotation. Annotation sets only grow, so the
-// union across observations is authoritative.
-const annotationsPerSubsegment = new Map();
+// union across observations is authoritative. Ownership (which invocation
+// opened the subsegment) is recorded by the handler at open time, by object
+// identity, outside the context machinery under test.
+const subsegmentsById = new Map();
 for (const result of results) {
   for (const subsegment of result.subsegments) {
-    const annotations =
-      annotationsPerSubsegment.get(subsegment.subsegmentId) ?? new Set();
-    for (const { key } of subsegment.invocationAnnotations) {
-      annotations.add(key);
+    const entry = subsegmentsById.get(subsegment.subsegmentId) ?? {
+      openedBy: subsegment.openedBy,
+      annotations: new Map(),
+    };
+    entry.openedBy ??= subsegment.openedBy;
+    for (const { key, value } of subsegment.invocationAnnotations) {
+      entry.annotations.set(key, value);
     }
-    annotationsPerSubsegment.set(subsegment.subsegmentId, annotations);
+    subsegmentsById.set(subsegment.subsegmentId, entry);
   }
 }
 
-// The invariant: every invocation's annotation on exactly one subsegment
-// (its own), at most one annotation per subsegment, none lost
+// The invariant: every annotation must sit on the subsegment opened by the
+// invocation that wrote it — and every invocation's annotation must exist
+// somewhere. Violations are reported by symptom:
+//   cross-attribution — invocation A's annotation on B's subsegment
+//   loss             — an annotation that never landed on any subsegment
+//                      (resolved to the facade, whose mutators are no-op
+//                      stubs in Lambda mode)
 const violations = [];
 const seen = new Set();
-for (const [subsegmentId, annotations] of annotationsPerSubsegment) {
-  if (annotations.size > 1) {
-    violations.push(
-      `subsegment ${subsegmentId.slice(0, 8)} carries ${annotations.size} different invocations' annotations: ${[...annotations].join(', ')}`
-    );
-  }
-  for (const key of annotations) {
-    if (seen.has(key)) {
-      violations.push(`annotation ${key} appears on more than one subsegment`);
-    }
+for (const [subsegmentId, { openedBy, annotations }] of subsegmentsById) {
+  for (const [key, writer] of annotations) {
     seen.add(key);
+    if (writer !== openedBy) {
+      violations.push(
+        `cross-attribution: annotation written by ${writer} landed on the subsegment opened by ${openedBy} (${subsegmentId.slice(0, 8)})`
+      );
+    }
   }
 }
 const missing = Array.from({ length: INVOCATION_COUNT }, (_, i) => `${RUN_ID}_${i}`)
   .filter((key) => !seen.has(key));
 if (missing.length > 0) {
-  violations.push(`annotations lost entirely (never landed on any subsegment): ${missing.join(', ')}`);
+  const lostInvocations = missing.map(
+    (key) => `inv-${key.slice(RUN_ID.length + 1)}`
+  );
+  violations.push(
+    `loss: annotations from ${lostInvocations.join(', ')} never landed on any subsegment`
+  );
   const warnings = [...new Set(results.flatMap((r) => r.warnings))];
   if (warnings.length > 0) {
     violations.push(`function warnings: ${warnings.join(' | ')}`);

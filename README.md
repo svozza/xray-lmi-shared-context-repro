@@ -67,33 +67,54 @@ Instances support, CDK bootstrapped.
 
 ```sh
 npm install
-npm run deploy    # VPC + capacity provider + function (~6 minutes)
-npm run repro     # slot mode — FAILS: annotations land on the wrong invocation's subsegment
-npm run control   # capture mode — PASSES: captureAsyncFunc isolates correctly
+npm run deploy     # VPC + capacity provider + function (~6 minutes)
+npm run repro      # slot mode — FAILS: cross-attribution + silent loss
+npm run repro:gap  # slot mode with an event-loop yield before close — FAILS: pure cross-attribution
+npm run control    # capture mode — PASSES: captureAsyncFunc isolates correctly
 npm run destroy
 ```
 
 ## Expected output
 
-`npm run repro` (the bug):
+`npm run repro` (the bug — both symptoms):
 
 ```
 initialization type: lambda-managed-instances
-23 execution environments, 14/30 invocations observed a concurrent peer
+24 execution environments, 12/30 invocations observed a concurrent peer
 
 FAIL: annotations misattributed across concurrent invocations
-  - annotations lost entirely (never landed on any subsegment): run..._16, run..._17, run..._21, run..._27, run..._29
+  - cross-attribution: annotation written by inv-0 landed on the subsegment opened by inv-26 (b7b07179)
+  - cross-attribution: annotation written by inv-10 landed on the subsegment opened by inv-15 (f96d0c55)
+  - cross-attribution: annotation written by inv-12 landed on the subsegment opened by inv-19 (9d41d37d)
+  ...
+  - loss: annotations from inv-15, inv-19, inv-26, ... never landed on any subsegment
 ```
 
-The visible symptom depends on interleaving order. When an overlapped
-invocation resumes after its peer has already closed and restored the facade,
-its `getSegment()` resolves to the facade — whose mutating methods are
-no-op stubs in Lambda mode — and the annotation is silently dropped (shown
-above; observed on every run). When it resumes while the peer's subsegment is
-still active, the annotation lands on the *peer's* subsegment instead
-(`subsegment xxxxxxxx carries 2 different invocations' annotations`). Both are
-the same root cause: one process-wide slot resolving another invocation's
-state.
+The two symptoms are the same root cause caught at different moments in the
+interleaving. When invocation A resumes while B's subsegment still occupies
+the shared slot, A's annotation lands on **B's** subsegment
+(*cross-attribution*). When A resumes after B has already closed and restored
+the facade, A's `getSegment()` resolves to the facade — whose mutating
+methods are no-op stubs in Lambda mode — and the annotation is silently
+dropped (*loss*). Note the pairing in the output above: the invocations whose
+own annotations were lost (inv-15, inv-19, inv-26, ...) are exactly the ones
+whose subsegments received someone else's annotation — B's subsegment got A's
+data, and B's own write then hit the facade.
+
+`npm run repro:gap` (same bug, teardown deferred by one event-loop turn, as
+any integration whose close runs in a later lifecycle phase — middleware
+after-hooks, `finally` blocks behind an `await` — behaves):
+
+```
+FAIL: annotations misattributed across concurrent invocations
+  - cross-attribution: annotation written by inv-0 landed on the subsegment opened by inv-27 (230f3d9b)
+  - cross-attribution: annotation written by inv-1 landed on the subsegment opened by inv-19 (e0953dbe)
+  ...
+```
+
+With the gap, overlapped pairs annotate before either closes, so the symptom
+is pure cross-attribution — one invocation's data written into another
+invocation's trace, with no warning and no loss to make it noticeable.
 
 `npm run control` (the SDK's own isolation primitive, applied per invocation):
 

@@ -18,11 +18,29 @@ for (const proto of [Segment.prototype, Subsegment.prototype]) {
   proto.addNewSubsegment = function (name) {
     const subsegment = original.call(this, name);
     if (name.startsWith('## ')) {
-      trackedSubsegments.push({ subsegmentId: randomUUID(), ref: subsegment });
+      trackedSubsegments.push({
+        subsegmentId: randomUUID(),
+        ref: subsegment,
+        openedBy: null,
+        runId: null,
+      });
     }
     return subsegment;
   };
 }
+
+// Ownership ground truth: each invocation claims the subsegment it opened,
+// by object identity, immediately after creating it — before any context
+// resolution is involved. This lets the invoke script assert not just "one
+// annotation per subsegment" but "each annotation is on the subsegment its
+// own invocation opened".
+const claimSubsegment = (subsegment, event) => {
+  const tracked = trackedSubsegments.find((t) => t.ref === subsegment);
+  if (tracked) {
+    tracked.openedBy = event.invocationId;
+    tracked.runId = event.runId;
+  }
+};
 
 // The SDK reports missing/facade-segment problems via its logger and
 // console; capture warnings so lost annotations are diagnosable from the
@@ -70,6 +88,9 @@ const awaitPeer = async () => {
 const runSlotMode = async (event) => {
   const facade = AWSXRay.getSegment();
   const subsegment = facade.addNewSubsegment(`## handler`);
+  // Ownership ground truth: this invocation opened THIS subsegment, recorded
+  // outside the context machinery under test
+  claimSubsegment(subsegment, event);
   AWSXRay.setSegment(subsegment);
 
   const sawPeer = event.role === 'test' ? await awaitPeer() : false;
@@ -81,6 +102,16 @@ const runSlotMode = async (event) => {
   if (event.role === 'test') {
     const active = AWSXRay.getSegment();
     active.addAnnotation(`${event.runId}_${event.idx}`, event.invocationId);
+  }
+
+  // gapped variant: yield the event loop between annotate and close, as any
+  // integration whose teardown runs in a later lifecycle phase (middleware
+  // after-hooks, finally blocks behind an await) does. This keeps our
+  // subsegment in the slot long enough for an overlapping invocation to
+  // annotate it, surfacing the cross-attribution symptom rather than the
+  // silent-drop one.
+  if (event.gap) {
+    await setTimeout(0);
   }
 
   subsegment.close();
@@ -104,6 +135,7 @@ const runCaptureMode = (event) =>
   new Promise((resolve, reject) => {
     AWSXRay.captureAsyncFunc('## handler', async (subsegment) => {
       try {
+        claimSubsegment(subsegment, event);
         const sawPeer = event.role === 'test' ? await awaitPeer() : false;
         if (event.role === 'test') {
           const active = AWSXRay.getSegment();
@@ -134,12 +166,15 @@ export const handler = async (event) => {
     // Snapshot of every handler subsegment created in this environment so
     // far and the invocation annotations it carries; the invoke script
     // unions the snapshots into an attribution map
-    subsegments: trackedSubsegments.map(({ subsegmentId, ref }) => ({
-      subsegmentId,
-      invocationAnnotations: Object.entries(ref.annotations ?? {})
-        .filter(([key]) => key.startsWith(event.runId))
-        .map(([key, value]) => ({ key, value: String(value) })),
-      isClosed: ref.isClosed(),
-    })),
+    subsegments: trackedSubsegments
+      .filter((t) => t.runId === event.runId)
+      .map(({ subsegmentId, ref, openedBy }) => ({
+        subsegmentId,
+        openedBy,
+        invocationAnnotations: Object.entries(ref.annotations ?? {})
+          .filter(([key]) => key.startsWith(event.runId))
+          .map(([key, value]) => ({ key, value: String(value) })),
+        isClosed: ref.isClosed(),
+      })),
   };
 };
