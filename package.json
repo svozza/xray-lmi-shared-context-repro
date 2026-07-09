@@ -1,0 +1,25 @@
+{
+  "name": "xray-lmi-shared-context-repro",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Reproduction: aws-xray-sdk-core's process-wide CLS context misattributes segment writes across concurrent invocations on Lambda Managed Instances",
+  "scripts": {
+    "bundle": "esbuild handler/index.mjs --bundle --platform=node --target=node22 --format=esm --outfile=handler-dist/index.mjs --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\"",
+    "deploy": "npm run bundle && cdk deploy --app 'node cdk/app.mjs' --require-approval never",
+    "repro": "node invoke.mjs slot",
+    "control": "node invoke.mjs capture",
+    "destroy": "cdk destroy --app 'node cdk/app.mjs' --force"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudformation": "^3.700.0",
+    "@aws-sdk/client-lambda": "^3.700.0",
+    "aws-cdk-lib": "^2.261.0",
+    "aws-xray-sdk-core": "^3.12.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1100.0",
+    "esbuild": "^0.25.0"
+  }
+}
