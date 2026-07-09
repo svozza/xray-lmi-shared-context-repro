@@ -56,9 +56,13 @@ with separate before/after phases) cannot apply it themselves.
   asserted from these objects directly — the context-resolution machinery
   whose correctness is in question plays no part in the measurement, and
   nothing depends on trace delivery to X-Ray.
-- **One variable**: `slot` mode (shared-slot pattern above) and `capture` mode
-  (`captureAsyncFunc`) run the identical barrier, annotation, and assertion
-  path — only the segment-management primitive differs.
+- **One variable**: all modes run the identical barrier, annotation, and
+  assertion path — only the segment-management primitive differs. `slot` uses
+  the shared-slot pattern above; `slot-gap` is the same but yields the event
+  loop once between annotate and close, as integrations whose teardown runs in
+  a later lifecycle phase behave (middleware after-hooks, `finally` blocks
+  behind an `await`); `capture` wraps the work in `captureAsyncFunc` as the
+  passing control.
 
 ## Running it
 
