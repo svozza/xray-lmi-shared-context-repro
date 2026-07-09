@@ -121,17 +121,3 @@ invocation's trace, with no warning and no loss to make it noticeable.
 ```
 PASS: all 30 invocations' annotations landed on exactly the subsegment their own invocation opened
 ```
-
-## Suggested direction
-
-The Lambda runtime now exposes invocation-scoped storage
-(`globalThis.awslambda.InvokeStore`, backed by `AsyncLocalStorage` under
-`AWS_LAMBDA_MAX_CONCURRENCY`) that wraps the entire invocation before any user
-code runs. Storing the active segment there in Lambda mode — instead of in the
-single process-wide CLS context — would isolate invocations for exactly the
-integrations that cannot use `captureAsyncFunc`, without any API change.
-Downstream, this mechanism has been validated on real LMI deployments (see
-aws-powertools/powertools-lambda-typescript#5446, which applies it at the
-wrapper layer as a stopgap — but SDK-internal consumers such as the AWS client
-patchers resolve their parents through `contextUtils.resolveSegment()` and can
-only be fixed inside the SDK).
