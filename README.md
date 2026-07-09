@@ -39,6 +39,22 @@ mechanism exists in the SDK; it just isn't applied per-invocation in Lambda
 mode, and integrations structured around lifecycle hooks (e.g. middleware
 with separate before/after phases) cannot apply it themselves.
 
+### Two symptoms, one cause
+
+Which symptom you observe depends on where the overlapped invocation resumes
+in the interleaving:
+
+- **Cross-attribution** — A resumes while B's subsegment still occupies the
+  shared slot: A's write lands on **B's** subsegment. One request's data is
+  recorded in another request's trace.
+- **Silent loss** — A resumes after B has closed and restored the facade:
+  A's `getSegment()` returns the facade, whose mutating methods are no-op
+  stubs in Lambda mode, so A's write is **dropped with no error or warning**.
+
+The two pair up: when B's subsegment received A's annotation, B's own
+annotation is typically the one that then hit the facade and vanished. The
+repro output shows exactly this pairing.
+
 ## Repro design
 
 - **Deterministic overlap, not timing luck**: the capacity provider's fleet is
@@ -94,16 +110,9 @@ FAIL: annotations misattributed across concurrent invocations
   - loss: annotations from inv-15, inv-19, inv-26, ... never landed on any subsegment
 ```
 
-The two symptoms are the same root cause caught at different moments in the
-interleaving. When invocation A resumes while B's subsegment still occupies
-the shared slot, A's annotation lands on **B's** subsegment
-(*cross-attribution*). When A resumes after B has already closed and restored
-the facade, A's `getSegment()` resolves to the facade — whose mutating
-methods are no-op stubs in Lambda mode — and the annotation is silently
-dropped (*loss*). Note the pairing in the output above: the invocations whose
-own annotations were lost (inv-15, inv-19, inv-26, ...) are exactly the ones
-whose subsegments received someone else's annotation — B's subsegment got A's
-data, and B's own write then hit the facade.
+Note the pairing described in [Two symptoms, one cause](#two-symptoms-one-cause):
+the invocations whose own annotations were lost (inv-15, inv-19, inv-26, ...)
+are exactly the ones whose subsegments received someone else's annotation.
 
 `npm run repro:gap` (same bug, teardown deferred by one event-loop turn, as
 any integration whose close runs in a later lifecycle phase — middleware
